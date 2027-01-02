@@ -205,19 +205,21 @@ async def _restore_stock(
 async def _reverse_tenders(
     session: AsyncSession, *, actor: User, invoice: Invoice
 ) -> list[dict[str, object]]:
-    """One negative payment per tender, each naming the payment it reverses."""
-    tenders = list(
+    """One negative payment per tender, each naming the payment it reverses.
+
+    THE IMPLEMENTATION MOVED, THE BEHAVIOUR DID NOT. A return of a mixed-tender sale needed exactly
+    this shape with a partial amount instead of the whole one, so the loop lives in
+    `payment_service.reverse_tenders` and both callers pass through it. `amount=None` here means the
+    whole sale, which is what a cancellation is.
+    """
+    cash_total = sum(
         (
-            await session.execute(
-                select(Payment).where(
-                    Payment.invoice_id == invoice.id,
-                    Payment.is_deleted.is_(False),
-                    Payment.reverses_payment_id.is_(None),
-                )
-            )
-        ).scalars()
+            t.amount
+            for t in await payment_service.live_tenders(session, invoice.id)
+            if t.method == "cash"
+        ),
+        Decimal("0.00"),
     )
-    cash_total = sum((t.amount for t in tenders if t.method == "cash"), Decimal("0.00"))
     drawer: CashSession | None = None
     if cash_total > 0 and invoice.cash_session_id is not None:
         # CASH LEAVES THE DRAWER THAT TOOK IT, WHICH IS THE DOCUMENT'S DAY (plan ٣.٤/٣.٥).
@@ -236,37 +238,14 @@ async def _reverse_tenders(
             )
         ).scalar_one_or_none()
 
-    reversed_rows: list[dict[str, object]] = []
-    for tender in tenders:
-        payment = await payment_service.record(
-            session,
-            actor=actor,
-            branch_id=invoice.branch_id,
-            amount=-tender.amount,
-            method=tender.method,
-            invoice_id=invoice.id,
-            cash_session_id=(drawer.id if drawer is not None and tender.method == "cash" else None),
-            reference=f"cancel:{tender.id}",
-        )
-        payment.reverses_payment_id = tender.id
-        reversed_rows.append(
-            {
-                "payment_id": str(tender.id),
-                "reversal_id": str(payment.id) if payment.id else None,
-                "method": tender.method,
-                "amount": str(tender.amount),
-            }
-        )
-    await session.flush()
-    for row, tender in zip(reversed_rows, tenders, strict=True):
-        row["reversal_id"] = str(
-            (
-                await session.execute(
-                    select(Payment.id).where(Payment.reverses_payment_id == tender.id)
-                )
-            ).scalar_one()
-        )
-    return reversed_rows
+    return await payment_service.reverse_tenders(
+        session,
+        actor=actor,
+        invoice=invoice,
+        amount=None,
+        cash_session_id=(drawer.id if drawer is not None else None),
+        reference_prefix="cancel",
+    )
 
 
 async def cancel_invoice(
