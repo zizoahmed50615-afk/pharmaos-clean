@@ -1800,12 +1800,19 @@ async def _verify_staging_async(
             )
             decrypted_sample = plaintext[:3] + "…"  # never log full PII
             encrypted_checked = True
+        # READ THE TOTALS BEFORE THE CONNECTION CLOSES. This line was added after the `finally`
+        # below, so every restore raised `asyncpg.exceptions._base.InterfaceError: connection is
+        # closed` at the end of verification - after the swap, in the middle of the path that
+        # decides whether the restored cluster is usable. It went unnoticed because the only tests
+        # that reach it are the cluster ones, and they run in the gate image: measured on the #89+#91
+        # combination, chunks 39, 134 and 185 all failed with that sentence.
+        counts = await _table_counts(conn, RESTORE_TOTAL_TABLES)
     finally:
         await conn.close()
     return {
         "users": users,
         "permissions": permissions,
-        "counts": await _table_counts(conn, RESTORE_TOTAL_TABLES),
+        "counts": counts,
         "encrypted_field_verified": encrypted_checked,
         "encrypted_sample": decrypted_sample,
     }
