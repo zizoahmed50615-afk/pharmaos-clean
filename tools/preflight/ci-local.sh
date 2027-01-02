@@ -97,6 +97,18 @@ run "abstention consumers" apps/api npm run -s check:abstention-consumers
 # every clone - and it exits 2 on an allowlist entry with no reason or one whose file is gone.
 run "secret scan (tree and history)" . "$PY" tools/guards/secret-scan.py
 run "secret scan proves it can fail" . "$PY" tools/guards/secret-scan.py --plant
+# THE STEP THAT WOULD HAVE SAVED A FIFTY-MINUTE SWEEP. On 2 Jan 2027 PR 90's backup fix cured the 500
+# that test_scenario_role_route_sweep.py pinned behind a strict xfail, the marker stayed, and the api gate
+# found it in the image: "SWITCHED-OFF ... passed with the marker ignored". The checker is an ordinary
+# script in the tree (apps/api/scripts/check-xfail-reaches-assertion.py), not an image-only step, so it can
+# run here - it needs the QA cluster because it runs each marked test with --runxfail. Named as unmeasured
+# rather than skipped when the cluster is not up.
+if [ -n "${TEST_DATABASE_URL:-}" ] && [ "$FAST" = 0 ]; then
+  run "xfail markers are earned" apps/api "$PY" scripts/check-xfail-reaches-assertion.py --self-test
+  run "xfail markers are earned (the markers)" apps/api "$PY" scripts/check-xfail-reaches-assertion.py
+else
+  note "the xfail-marker check: needs the QA cluster (tools/preflight/qa-cluster.sh start); it is the step that found PR 90's unearned marker on 2 Jan 2027, so run it with TEST_DATABASE_URL set before a push that touches a test"
+fi
 run "the local set covers CI" . node tools/preflight/check-ci-local-covers-ci.mjs
 
 # ---- job: the API's typing ratchet (needs an interpreter with the API importable)
