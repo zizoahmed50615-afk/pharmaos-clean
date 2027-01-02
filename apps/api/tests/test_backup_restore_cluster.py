@@ -723,7 +723,25 @@ def test_restore_rollback_on_post_promotion_failure(
 
         _run(_add_live_user())
 
+        async def _usernames() -> set[str]:
+            conn = await asyncpg.connect(_dsn("pharmaos"))
+            try:
+                return {row["username"] for row in await conn.fetch("SELECT username FROM users")}
+            finally:
+                await conn.close()
+
+        live_before = _run(_usernames())
+        assert live_before == {"restore-admin", "live-only-user"}
+
+        seen_while_migrating: list[set[str]] = []
+
         def _fail_migrations(*_args: object, **_kwargs: object) -> dict[str, object]:
+            # Migrations run AFTER the swap, against the LIVE port, so whatever the
+            # cluster serves at this instant is the promoted snapshot. Reading it
+            # here is the only proof the swap happened at all: every assertion after
+            # the rollback (2 users, no rollback point left, cluster running) is also
+            # satisfied by a restore that silently did nothing.
+            seen_while_migrating.append(_run(_usernames()))
             raise RuntimeError("simulated migration failure")
 
         monkeypatch.setattr(migrations_runner, "run_migrations", _fail_migrations)
@@ -735,8 +753,14 @@ def test_restore_rollback_on_post_promotion_failure(
                 live_port=_LIVE_PORT,
             )
 
+        # Promoted: the live cluster held the BACKUP's one user, not the pair it had
+        # a moment earlier.
+        assert seen_while_migrating == [{"restore-admin"}]
+        # Rolled back: the pair is back, byte-for-byte the rows this device held.
         users_after, _ = _run(_fetch_proof(_dsn("pharmaos")))
         assert users_after == 2
+        assert _run(_usernames()) == live_before
+        assert (live_dir / "PG_VERSION").is_file()
         assert not (live_dir / backup_service._INPLACE_PREVIOUS_NAME).exists()
     finally:
         backup_service._stop_cluster(live_dir, tolerate_not_running=True)
