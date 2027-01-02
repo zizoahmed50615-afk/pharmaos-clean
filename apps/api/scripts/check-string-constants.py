@@ -44,6 +44,18 @@ REPO = Path(__file__).resolve().parents[3]
 
 # (file, sha256 of the base value's first 12 hex) -> why the change is deliberate.
 ACCEPTED: dict[tuple[str, str], str] = {
+    # A RESTORE TEST'S ASSERTION MESSAGE, STRENGTHENED (2 Jan 2027). The numbering test passed
+    # on a silent no-op: it asserted a floor the no-op also met. It now requires the counter to
+    # hold the numbers the device printed after the backup, so the message names those numbers
+    # instead of the floor. Same subject, a claim only a real restore can satisfy.
+    (
+        "apps/api/tests/test_numbering_across_restore.py",
+        "a78ce9117df6",
+    ): "the numbering assertion now names the printed numbers instead of a floor a no-op meets",
+    (
+        "apps/api/tests/test_numbering_across_restore.py",
+        "3024797b2f8d",
+    ): "the numbering assertion now names the printed numbers instead of a floor a no-op meets",
     # THE BACKUP RECORD SAYS SOMETHING WORSE THAN THE TRUTH (2 Jan 2027, three instances, found
     # by V4-1-BKP-016). Both docstrings described a contract that was wrong: the model said
     # `secondary_verified` was false when there is no second destination while the service sends

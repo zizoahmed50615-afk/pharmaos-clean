@@ -171,6 +171,118 @@ def test_a_job_that_fails_on_the_secondary_records_the_primary_it_wrote(
     assert status["backup_file"] == primary.name, "the record names the backup that survived"
 
 
+def _sealed_archive(tmp_path: Path) -> Path:
+    """A real archive with a real sidecar, written without touching a cluster."""
+    path = tmp_path / f"pharmaos_corruption{backup_service.BACKUP_SUFFIX}"
+    path.write_bytes(backup_service._seal_archive({"meta.json": b"{}", "db.dump": b"dump"}))
+    backup_service.write_checksum(path)
+    return path
+
+
+def test_a_damaged_archive_is_named_as_corruption_not_a_wrong_key(tmp_path: Path) -> None:
+    """The same bytes the health panel calls backup_corrupt must not read as a key problem.
+
+    A bit flip and a wrong key both end in AES-GCM's InvalidTag, so the restore used to tell an
+    operator to import another device's key for a file that was simply damaged. The sidecar needs
+    no key and answers that question first.
+    """
+    path = _sealed_archive(tmp_path)
+    damaged = bytearray(path.read_bytes())
+    damaged[-1] ^= 0x01
+    path.write_bytes(bytes(damaged))
+
+    with pytest.raises(backup_service.BackupCorruptError) as raised:
+        backup_service.decrypt_backup(path)
+    message = str(raised.value)
+    assert "damaged" in message
+    assert "not a wrong key" in message
+    assert not isinstance(raised.value, backup_service.BackupKeyMismatchError)
+
+
+def test_a_truncated_archive_is_named_as_truncation(tmp_path: Path) -> None:
+    """Too few bytes to hold a nonce and a tag is not a key problem either, sidecar or not."""
+    path = tmp_path / f"pharmaos_truncated{backup_service.BACKUP_SUFFIX}"
+    path.write_bytes(b"PK\x03\x04 short")
+
+    with pytest.raises(backup_service.BackupCorruptError) as raised:
+        backup_service.decrypt_backup(path)
+    assert "truncated" in str(raised.value)
+
+
+def test_an_intact_archive_with_a_wrong_key_still_names_the_key(tmp_path: Path) -> None:
+    """The other direction: the new check must not swallow the key mismatch it exists beside."""
+    from pharmaos_api.security import keystore
+
+    path = _sealed_archive(tmp_path)
+    keystore.delete_secret(keystore.BACKUP_KEY_NAME)
+    keystore.ensure_backup_key()
+
+    with pytest.raises(backup_service.BackupKeyMismatchError) as raised:
+        backup_service.decrypt_backup(path)
+    assert "does not match this backup" in str(raised.value)
+
+
+def _backup_off_settings() -> object:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(pre_migration_backup=False)
+
+
+def test_a_production_device_refuses_to_upgrade_with_the_backup_switched_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D5: "every upgrade path takes a backup" cannot be a flag a device may turn off.
+
+    PRE_MIGRATION_BACKUP=false used to skip the mandatory pre-upgrade backup with a log warning, so
+    the one safety net between a failed migration and a pharmacy with no way back was optional. A
+    production device now refuses to apply anything; development keeps the escape hatch.
+    """
+    import asyncio
+
+    monkeypatch.setattr("pharmaos_api.config.get_settings", _backup_off_settings)
+    monkeypatch.setattr("pharmaos_api.config.is_production_process", lambda: True)
+    hook = backup_service.pre_migration_backup_hook(hold_maintenance_lock=False)
+
+    with pytest.raises(backup_service.BackupError) as raised:
+        asyncio.run(hook(["20261220000700_one_migration"]))
+    message = str(raised.value)
+    assert "PRE_MIGRATION_BACKUP=false" in message
+    assert "refusing to apply 1 migration(s)" in message
+
+
+def test_a_development_run_may_skip_the_pre_upgrade_backup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other direction: the hatch exists, and it is not silent."""
+    import asyncio
+
+    monkeypatch.setattr("pharmaos_api.config.get_settings", _backup_off_settings)
+    monkeypatch.setattr("pharmaos_api.config.is_production_process", lambda: False)
+    hook = backup_service.pre_migration_backup_hook(hold_maintenance_lock=False)
+
+    asyncio.run(hook(["20261220000700_one_migration"]))  # no backup, no raise
+
+
+def test_restore_totals_are_compared_and_a_mismatch_is_named() -> None:
+    """D4: «مطابقة المجاميع» is a comparison, not a count that looks plausible.
+
+    The drill compared 26 measures and an md5 of the ordered row text externally and they matched,
+    so the property is achievable; nothing in the product asked the question. These three arms are
+    the whole rule: a match, a mismatch that names the table, and an archive that carries no totals
+    at all - which is NOT MEASURED, not a pass.
+    """
+    recorded = {"users": 3, "batches": 41}
+    assert backup_service.totals_mismatch(recorded, {"users": 3, "batches": 41}) == {}
+    assert backup_service.totals_mismatch(recorded, {"users": 3, "batches": 40}) == {
+        "batches": (41, 40)
+    }
+    # a table the archive counted and the restored cluster does not have is a mismatch, not a zero
+    assert backup_service.totals_mismatch(recorded, {"users": 3}) == {"batches": (41, None)}
+    # an archive taken before the totals existed says so instead of claiming a match
+    assert backup_service.totals_mismatch(None, {"users": 3}) is None
+    assert backup_service.totals_mismatch({}, {"users": 3}) is None
+
+
 def test_retention_keeps_newest_and_removes_sidecars(tmp_path: Path) -> None:
     names = [f"pharmaos_2026010{i}T000000Z{backup_service.BACKUP_SUFFIX}" for i in range(1, 6)]
     for i, name in enumerate(names):

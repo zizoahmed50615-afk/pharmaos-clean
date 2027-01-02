@@ -139,18 +139,54 @@ def test_restore_does_not_rewind_the_document_number_counter(
         assert _run(_sell(async_dsn("pharmaos"), branch_id)) == f"INV-{day:%Y%m%d}-0009"
         assert _run(_counter(dsn("pharmaos"), branch_id)) == 9
 
+        # A ROW THE SNAPSHOT CANNOT HAVE, because the assertions below passed on a restore that
+        # silently did nothing: a no-op leaves the counter at 9 and the next sale at 0010, which is
+        # exactly what this test used to require. This branch was created after the backup, so it
+        # exists only in the live database and must be gone once the snapshot is in place.
+        post_backup_branch = "صيدلية بعد النسخة"
+        _run(_branch_named(dsn("pharmaos"), post_backup_branch))
+
         backup_service.restore_to_cluster(backup_file, pgdata_dir=live_dir, live_port=port)
 
-        # The database is the snapshot again (counter 7); the mark says 9.
+        # THE DATABASE IS THE SNAPSHOT AGAIN: the post-backup row is gone, which is the only thing
+        # here a no-op could not fake.
+        assert _run(_branch_count(dsn("pharmaos"), post_backup_branch)) == 0, (
+            "a branch created after the backup survived the restore, so the database is not the "
+            "snapshot and every assertion below is about a restore that did not happen"
+        )
+        # The mark says 9 and the snapshot says 7, so the counter is exactly 9 - not "at least 9",
+        # which a no-op also satisfies.
         after = _run(_counter(dsn("pharmaos"), branch_id))
-        assert after >= 9, (
-            f"restore rewound the invoice counter to {after}; numbers 8 and 9 were "
-            f"printed after the backup and the next allocation would reissue 8"
+        assert after == 9, (
+            f"the restored counter is {after} where the snapshot's 7 raised to the durable mark of "
+            f"9 is exactly 9; a no-op reads 9 as well, which is why the row check above comes first"
         )
         # And the sale after the restore is past every printed number.
         assert _run(_sell(async_dsn("pharmaos"), branch_id)) == f"INV-{day:%Y%m%d}-0010"
     finally:
         backup_service._stop_cluster(live_dir, tolerate_not_running=True)
+
+
+async def _branch_named(dsn_url: str, name: str) -> str:
+    conn = await asyncpg.connect(dsn_url)
+    try:
+        return str(
+            await conn.fetchval(
+                "INSERT INTO branches (name, country_code, currency_code) VALUES ($1, 'EG', 'EGP') "
+                "RETURNING id",
+                name,
+            )
+        )
+    finally:
+        await conn.close()
+
+
+async def _branch_count(dsn_url: str, name: str) -> int:
+    conn = await asyncpg.connect(dsn_url)
+    try:
+        return int(await conn.fetchval("SELECT count(*) FROM branches WHERE name = $1", name) or 0)
+    finally:
+        await conn.close()
 
 
 async def _branch(dsn_url: str) -> str:

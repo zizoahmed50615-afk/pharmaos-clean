@@ -39,6 +39,28 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+async def _branch_named(dsn_url: str, name: str) -> str:
+    conn = await asyncpg.connect(dsn_url)
+    try:
+        return str(
+            await conn.fetchval(
+                "INSERT INTO branches (name, country_code, currency_code) VALUES ($1, 'EG', 'EGP') "
+                "RETURNING id",
+                name,
+            )
+        )
+    finally:
+        await conn.close()
+
+
+async def _branch_count(dsn_url: str, name: str) -> int:
+    conn = await asyncpg.connect(dsn_url)
+    try:
+        return int(await conn.fetchval("SELECT count(*) FROM branches WHERE name = $1", name) or 0)
+    finally:
+        await conn.close()
+
+
 def _run(coro: object) -> object:
     return asyncio.run(coro)  # type: ignore[arg-type]
 
@@ -83,13 +105,24 @@ def test_restore_keeps_the_licence_high_water_file(
         mark_file.write_text(_MARK, encoding="utf-8")
         assert highwater.read(live_dir) is not None
 
+        # A ROW THE SNAPSHOT CANNOT HAVE. Without it this test passed on a restore that silently did
+        # nothing: a no-op never touched the mark either, so "the mark is still there" proved
+        # nothing. This branch was created after the backup and must be gone once the snapshot is in
+        # place, which is the half a no-op cannot fake.
+        post_backup_branch = "صيدلية بعد النسخة"
+        _run(_branch_named(dsn("pharmaos"), post_backup_branch))
+
         backup_service.restore_to_cluster(
             backup_file,
             pgdata_dir=live_dir,
             live_port=port,
         )
 
-        # The database was replaced by the snapshot; the durable mark must not be.
+        # THE DATABASE IS THE SNAPSHOT, and then the mark survived it.
+        assert _run(_branch_count(dsn("pharmaos"), post_backup_branch)) == 0, (
+            "a branch created after the backup survived the restore, so the database was not "
+            "replaced and 'the mark is still there' says nothing about a restore"
+        )
         assert mark_file.is_file(), "restore deleted the licence high-water file"
         assert mark_file.read_text(encoding="utf-8").strip() == _MARK
         read_back = highwater.read(live_dir)

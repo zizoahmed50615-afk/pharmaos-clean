@@ -61,6 +61,9 @@ from pharmaos_api.utils_async import run_coro_sync
 logger = logging.getLogger(__name__)
 
 _NONCE_SIZE = 12
+# AES-GCM's authentication tag, so a blob too short to hold nonce + tag + ciphertext is
+# named as truncated rather than decrypted into an InvalidTag that reads as a wrong key.
+_GCM_TAG_SIZE = 16
 _BACKUP_CONTEXT = b"pharmaos.backup.v1"
 
 # ── the keys envelope (recovery_v1) ────────────────────────────────────────────
@@ -220,6 +223,17 @@ class BackupKeyMismatchError(BackupError):
     """The stored backup key does not decrypt this backup."""
 
 
+class BackupCorruptError(BackupError):
+    """The archive is damaged, and that is a different fact from a wrong key.
+
+    A wrong key and a bit-flipped file both end in AES-GCM's InvalidTag, so the
+    restore used to report every damaged archive as "the stored backup key does
+    not match this backup" with a hint to import another device's key - while the
+    health panel read the same bytes as `backup_corrupt: checksum mismatch`. The
+    two need different actions: import a key, or find another copy of the file.
+    """
+
+
 class RestoreRolledBackError(BackupError):
     """The swap happened, a post-promotion step failed, and the device was put back.
 
@@ -296,6 +310,84 @@ def _keys_bundle() -> bytes:
             "clock_hmac_key_hex": clock_key.hex() if clock_key is not None else None,
         }
     ).encode("utf-8")
+
+
+#: THE TABLES A RESTORE ACCOUNTS FOR. A schema gate says the tables exist; a count says the
+#: rows arrived. Every one of these exists in 1.0, and a table missing on either side is reported
+#: rather than counted as zero, because "the table is gone" and "the table is empty" need
+#: different actions.
+RESTORE_TOTAL_TABLES = (
+    "users",
+    "permissions",
+    "installation_state",
+    "medications",
+    "batches",
+    "stock_movements",
+    "sales",
+    "suppliers",
+    "customers",
+)
+
+
+def totals_mismatch(recorded: object, staged: object) -> dict[str, tuple[object, object]] | None:
+    """Which tables disagree, `{}` when every one agrees, None when nothing was recorded.
+
+    None is NOT a pass: an archive taken before 2 Jan 2027 carries no totals, so the restore can
+    report the counts were not measured and must not imply they matched. A table the archive counted
+    and the restored cluster does not have is a mismatch, not a zero.
+    """
+    if not isinstance(recorded, dict) or not recorded or not isinstance(staged, dict):
+        return None
+    return {
+        table: (count, staged.get(table))
+        for table, count in recorded.items()
+        if staged.get(table) != count
+    }
+
+
+async def _table_counts(conn: object, tables: tuple[str, ...]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for table in tables:
+        present = await conn.fetchval(  # type: ignore[attr-defined]
+            "SELECT to_regclass($1) IS NOT NULL", f"public.{table}"
+        )
+        if present:
+            # noqa: S608 - the table name comes from RESTORE_TOTAL_TABLES, a module constant,
+            # never from input; an identifier cannot be a query parameter.
+            counts[table] = int(
+                await conn.fetchval(  # type: ignore[attr-defined]
+                    f"SELECT COUNT(*) FROM public.{table}"  # noqa: S608
+                )
+                or 0
+            )
+    return counts
+
+
+def _source_totals(url: str) -> dict[str, int]:
+    """What the source database held when the archive was taken.
+
+    Read at creation and stored in meta.json, because the archive is the only thing a
+    replacement device has: after the swap the source is gone, and a restore that cannot say
+    "these are the same rows" can only say "this looks plausible". Best effort - a source that
+    cannot be read produces no totals, and the restore reports them NOT MEASURED rather than
+    inventing a match.
+    """
+
+    async def _q() -> dict[str, int]:
+        try:
+            conn = await asyncpg.connect(url, timeout=10, server_settings=session_server_settings())
+        except Exception:
+            logger.warning("could not read source totals; the archive carries none", exc_info=True)
+            return {}
+        try:
+            return await _table_counts(conn, RESTORE_TOTAL_TABLES)
+        except Exception:
+            logger.warning("could not count the source tables", exc_info=True)
+            return {}
+        finally:
+            await conn.close()
+
+    return run_coro_sync(_q())
 
 
 def _server_facts(url: str) -> dict[str, object]:
@@ -466,6 +558,10 @@ def create_backup(backup_dir: Path, *, database_url: str | None = None) -> Path:
                     # thing a new device has, and the number it carries is what tells a restore
                     # whether it is about to undo an erasure.
                     "erasures": _erasure_facts(url),
+                    # THE ROWS THIS ARCHIVE HOLDS, so a restore can prove it moved them all rather
+                    # than prove the tables exist. A count is the cheapest question with a
+                    # yes-or-no answer, and it is the one «مطابقة المجاميع» asks for.
+                    "totals": _source_totals(url),
                 }
             ).encode("utf-8"),
         )
@@ -643,6 +739,20 @@ def pre_migration_backup_hook(
         from pharmaos_api.config import get_settings
 
         if not get_settings().pre_migration_backup:
+            # NOT A SETTING A DEVICE MAY CARRY. "Every upgrade path takes a backup" is the
+            # acceptance, and a configuration flag that turns it off is a hole in it: the only
+            # thing between a failed migration and a pharmacy with no way back. Development keeps
+            # the escape hatch, because a test suite that dumps a database per migration is a
+            # suite nobody runs; production refuses to apply anything.
+            from pharmaos_api.config import is_production_process
+
+            if is_production_process():
+                raise BackupError(
+                    "the pre-upgrade backup is switched off on this device "
+                    "(PRE_MIGRATION_BACKUP=false) and it is running in production. Every upgrade "
+                    f"path must take a backup before it touches the schema: refusing to apply "
+                    f"{len(pending)} migration(s). Remove the setting and run the upgrade again."
+                )
             logger.warning(
                 "pre-migration backup DISABLED by configuration; applying %d migration(s) "
                 "without a safety backup",
@@ -758,6 +868,30 @@ def decrypt_backup(backup_file: Path) -> dict[str, bytes]:
         raise BackupError(f"backup file not found: {backup_file}") from exc
     except OSError as exc:
         raise BackupError(f"the backup file {backup_file} cannot be read: {exc}") from exc
+    # CORRUPTION IS NAMED BEFORE THE KEY IS BLAMED. The sidecar is written beside every
+    # backup and is the one check that needs no key, so it answers the question GCM cannot:
+    # is this file damaged, or is it intact and the key wrong. Without it a bit-flipped
+    # archive reached InvalidTag and was reported as a key mismatch, which sends an operator
+    # to import a key that was never the problem. A missing sidecar is not corruption (older
+    # archives have none) and falls through to GCM.
+    sidecar = backup_file.with_name(backup_file.name + CHECKSUM_SUFFIX)
+    if sidecar.is_file():
+        try:
+            expected = sidecar.read_text(encoding="ascii").split()[0].strip().lower()
+        except (OSError, IndexError):
+            expected = ""
+        if expected and hashlib.sha256(blob).hexdigest() != expected:
+            raise BackupCorruptError(
+                f"the backup file {backup_file} is damaged: its bytes no longer match "
+                f"{sidecar.name}. This is corruption, not a wrong key - the same file the "
+                "health panel reports as backup_corrupt. Restore from another copy; importing "
+                "a key will not help."
+            )
+    if len(blob) <= _NONCE_SIZE + _GCM_TAG_SIZE:
+        raise BackupCorruptError(
+            f"the backup file {backup_file} is truncated: {len(blob)} byte(s) cannot hold an "
+            "archive header. This is corruption, not a wrong key."
+        )
     nonce, ciphertext = blob[:_NONCE_SIZE], blob[_NONCE_SIZE:]
     try:
         tar_bytes = AESGCM(key).decrypt(nonce, ciphertext, _BACKUP_CONTEXT)
@@ -1538,7 +1672,14 @@ def _init_staging(
     # this creates sits under the same parent as the cluster, which the installer
     # grants to the daily user, so the file inherits a grant that includes them.
     pw_dir = staging_dir.parent / f".pg-secret-{uuid.uuid4().hex[:8]}"
-    pw_dir.mkdir(mode=0o700)
+    # parents=True, BECAUSE A DISASTER RESTORE HAS NO PARENT YET. The guard that decides
+    # whether a restore target may be touched (_refuse_foreign_pgdata_target) explicitly
+    # allows a missing or empty directory "for a disaster restore", and that is exactly the
+    # case a pharmacy hits on a new machine after a disk failure. This line then died with a
+    # raw OSError - "[Errno 2] No such file or directory: <pgdata>/.pg-secret-..." - so the
+    # one target the guard permits was the one that could not restore. initdb makes its own
+    # directory; the secret it reads first had no such help.
+    pw_dir.mkdir(mode=0o700, parents=True)
     # Explicit access for the account running the install, inherited by the secret
     # written inside it: an inherited grant was not enough for the child that has
     # to read the file (see _grant_current_user).
@@ -1659,11 +1800,19 @@ async def _verify_staging_async(
             )
             decrypted_sample = plaintext[:3] + "…"  # never log full PII
             encrypted_checked = True
+        # READ THE TOTALS BEFORE THE CONNECTION CLOSES. This line was added after the `finally`
+        # below, so every restore raised `asyncpg.exceptions._base.InterfaceError: connection is
+        # closed` at the end of verification - after the swap, in the middle of the path that
+        # decides whether the restored cluster is usable. It went unnoticed because the only tests
+        # that reach it are the cluster ones, and they run in the gate image: measured on the
+        # #89+#91 combination, chunks 39, 134 and 185 all failed with that sentence.
+        counts = await _table_counts(conn, RESTORE_TOTAL_TABLES)
     finally:
         await conn.close()
     return {
         "users": users,
         "permissions": permissions,
+        "counts": counts,
         "encrypted_field_verified": encrypted_checked,
         "encrypted_sample": decrypted_sample,
     }
@@ -2142,6 +2291,33 @@ def _restore_to_cluster_locked(
             encryption_key=bytes.fromhex(str(keys["encryption_key_hex"])),
         )
         logger.info("staging verification passed: %s", verification)
+        # THE TOTALS, BEFORE ANYTHING MOVES. A restore that cannot say "the same rows came back"
+        # can only say "this looks plausible": the schema gate checks that tables exist, this checks
+        # that the rows arrived. An archive with no totals (taken before 2 Jan 2027) is reported NOT
+        # MEASURED and does not block - refusing an old restore point would be worse than not
+        # measuring it, and the archive is often the only thing a pharmacy has left.
+        recorded = meta.get("totals")
+        staged = verification.get("counts") if isinstance(verification, dict) else None
+        mismatched = totals_mismatch(recorded, staged)
+        if mismatched is None:
+            logger.warning(
+                "this archive carries no totals (taken before 2 Jan 2027), so the restored row "
+                "counts were NOT MEASURED against the source"
+            )
+        elif mismatched:
+            detail = ", ".join(
+                f"{table}: archive {archive}, restored {restored}"
+                for table, (archive, restored) in mismatched.items()
+            )
+            raise BackupError(
+                "the restored rows do not match the archive's own totals, so the promotion is "
+                f"refused and the live database is untouched: {detail}"
+            )
+        else:
+            logger.info(
+                "restore totals match the archive across %d table(s)",
+                len(recorded) if isinstance(recorded, dict) else 0,
+            )
         # The staging server MUST be down before its contents are moved —
         # a running server holds open handles (rename would fail on Windows)
         # and a copied-under-it data dir would corrupt the promotion.
