@@ -244,4 +244,15 @@ async def test_the_owner_can_create_a_backup_without_a_500(db_session) -> None:
             params={"branch_id": str(branch_id)},
             json={},
         )
-    assert resp.status_code != 500, resp.text
+    # NOT "NOT 500". The first version of this assertion was `status_code != 500`, which passes on a
+    # 200, a 400, a 403 and a 503 alike - so it could not tell "the backup button works" from
+    # "it stopped answering 500 for a different reason", and the marker's removal rested on it. The
+    # gate's own evidence had the same limit: "passed with the marker ignored" says the test passed,
+    # not that the route succeeded. The defect this pins is a response model that refused to
+    # serialise a SUCCESSFUL backup, so the test asserts the success and the field that caused it.
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["success"] is True, body
+    data = body["data"]
+    assert data["secondary_verified"] is None, data
+    assert data["size_bytes"] > 0, data
