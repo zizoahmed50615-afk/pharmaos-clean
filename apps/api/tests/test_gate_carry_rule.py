@@ -107,7 +107,7 @@ def test_a_web_only_commit_does_not_carry(repo: Path) -> None:
 
 
 def test_a_tools_change_does_not_carry_either(repo: Path) -> None:
-    """The case that was still open: the suite reads tools/design-rules, which was outside apps/api."""
+    """The case that was still open: the suite reads tools/design-rules, outside apps/api."""
     module = _load()
     (repo / "tools" / "design-rules").mkdir(parents=True)
     (repo / "tools" / "design-rules" / "check-dynamic-keys.mjs").write_text(

@@ -158,6 +158,116 @@ ACCEPTED: dict[tuple[str, str], str] = {
         "the module docstring that called defect 2 open: it is closed by the same change, and "
         "a docstring that says a fixed defect is open is the defect"
     ),
+    # THE CARRY RULE'S SENTENCES, REWORDED BECAUSE THE RULE CHANGED. The comparison is the root
+    # tree now, so the sentences that said 'the apps/api tree is unchanged' would be false. Each
+    # entry is keyed to the base value it replaces and dies when that value stops being the base.
+    # (2 Jan 2027, PR #95.)
+    (
+        "apps/api/scripts/gate_last_green.py",
+        "b68a234d6112",
+    ): ("carry sentence for ' commits carries the same ': the comparison is the whole tree now"),
+    (
+        "apps/api/scripts/gate_last_green.py",
+        "f7ec4d02b898",
+    ): ("carry sentence for ' tree': the comparison is the whole tree now"),
+    (
+        "apps/api/scripts/gate_last_green.py",
+        "380918b946a5",
+    ): ("carry sentence for '=': the comparison is the whole tree now"),
+    (
+        "apps/api/scripts/gate_last_green.py",
+        "761bd840e646",
+    ): ("carry sentence for ' commits carry the same ': the comparison is the whole tree now"),
+    (
+        "apps/api/scripts/gate_last_green.py",
+        "f82ec4c1f67a",
+    ): (
+        "carry sentence for "
+        "' tree and none of them has a record on "
+        ": the comparison is the whole tree now"
+    ),
+    (
+        "apps/api/scripts/gate_last_green.py",
+        "ac6ff04c914b",
+    ): ("carry sentence for '.green.txt), and the ': the comparison is the whole tree now"),
+    (
+        "apps/api/scripts/gate_last_green.py",
+        "eee56b5ae29a",
+    ): ("carry sentence for ' tree is UNCHANGED since ': the comparison is the whole tree now"),
+    (
+        "apps/api/scripts/gate_last_green.py",
+        "f89c277075dd",
+    ): ("carry sentence for ' - both resolve to ': the comparison is the whole tree now"),
+    (
+        "apps/api/scripts/gate_last_green.py",
+        "e43248bc5fee",
+    ): (
+        "carry sentence for "
+        "', compared as trees rather than inferre"
+        ": the comparison is the whole tree now"
+    ),
+    (
+        "apps/api/scripts/gate_last_green.py",
+        "6585db446c68",
+    ): (
+        "carry sentence for "
+        "') therefore carries the same API code t"
+        ": the comparison is the whole tree now"
+    ),
+    (
+        "apps/api/scripts/gate_last_green.py",
+        "b84b9b71b651",
+    ): (
+        "carry sentence for "
+        "' had changed, this arm would not answer"
+        ": the comparison is the whole tree now"
+    ),
+    (
+        "apps/api/scripts/gate_last_green.py",
+        "8ce1acaf2a07",
+    ): (
+        "carry sentence for "
+        "'the nearest ancestor with the same '"
+        ": the comparison is the whole tree now"
+    ),
+    (
+        "apps/api/scripts/gate_last_green.py",
+        "49cc3c614d75",
+    ): ("carry sentence for ' tree is ': the comparison is the whole tree now"),
+    (
+        "apps/api/scripts/gate_last_green.py",
+        "2e9e7471f607",
+    ): (
+        "carry sentence for "
+        "'The id of EVERY path the gate measures,"
+        ": the comparison is the whole tree now"
+    ),
+    (
+        "apps/api/scripts/gate_last_green.py",
+        "6f854062c993",
+    ): (
+        "carry sentence for "
+        "'THE NEAREST CERTIFIED ANCESTOR WHOSE ap"
+        ": the comparison is the whole tree now"
+    ),
+    # AND THE TEST THAT ENCODED THE OLD RULE. Its assertion message and its module docstring both
+    # stated the subtree rule, so both had to change when the rule did - the test was rewritten
+    # rather than deleted because deleting it would have removed the direction that must not break.
+    (
+        "apps/api/tests/test_gate_carry_rule.py",
+        "fba2c8f6b60b",
+    ): (
+        "the assertion message of the test that asserted the old subtree rule: it now asserts the "
+        "opposite, because a web-only change must NOT carry"
+    ),
+    (
+        "apps/api/tests/test_gate_carry_rule.py",
+        "f23ad225513b",
+    ): (
+        "the module docstring that described the four-path rule: it now describes the whole-tree "
+        "rule and the defect that made it necessary"
+    ),
+    # --- end of the carry-rule sentences ---
 }
 
 
