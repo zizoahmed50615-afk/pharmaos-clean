@@ -88,6 +88,9 @@ def _qty_text(value: Decimal) -> str:
 
 
 _REFUND_METHODS = {"cash", "card", "wallet", "bank_transfer", "store_credit"}
+#: The tenders that move money rather than credit. A refund splits across these and only these:
+#: store_credit and exchange are balances, not cash, and they have their own ledger lines.
+_MONEY_TENDERS = {"cash", "card", "wallet", "bank_transfer"}
 # The owner's rule (app chat 2026-12-15 18:11): a return refunds the money, and the
 # quantity returns to stock only if the item came back in the same sound condition.
 #   sound      restocks sellable.
@@ -402,7 +405,7 @@ async def create_return(
     original_invoice_id: uuid.UUID,
     lines: list[ReturnLine],
     reason: str | None = None,
-    refund_method: str = "cash",
+    refund_method: str | None = None,
     defer_settlement: bool = False,
     serials: list[str] | None = None,
     commit: bool = True,
@@ -431,7 +434,9 @@ async def create_return(
     """
     if not lines:
         raise ApiError(ErrorCode.VALIDATION_FAILED, 422, message="Empty return.")
-    if refund_method not in _REFUND_METHODS:
+    # NONE IS A VALUE NOW: it means "split the refund the way the sale took the money". A name still
+    # has to be one the ledger knows.
+    if refund_method is not None and refund_method not in _REFUND_METHODS:
         raise ApiError(ErrorCode.VALIDATION_FAILED, 422, message="Invalid refund method.")
     lines = _merge_lines(lines)
 
@@ -664,9 +669,14 @@ async def create_return(
         paid_off = await receivables_service.balance(session, invoice.customer_id) <= Decimal(
             "0.00"
         )
+    # AN UNNAMED METHOD IS NOT A MISMATCH. The override rule exists for a caller who NAMES a
+    # tender the sale did not take; leaving it unnamed now means "split it the way it came in",
+    # which is never a
+    # reason to call a manager.
     tender_needs_override = (
         total > 0
         and sale_tenders
+        and refund_method is not None
         and refund_method not in sale_tenders
         and not (sale_tenders == {"credit"} and paid_off)
     )
@@ -1161,7 +1171,7 @@ async def settle_refund(
     actor: User,
     credit_note: Return,
     invoice: Invoice,
-    refund_method: str,
+    refund_method: str | None,
     relief: Decimal = Decimal("0.00"),
     exchange_credit: Decimal = Decimal("0.00"),
     store_credit_amount: Decimal = Decimal("0.00"),
@@ -1235,25 +1245,79 @@ async def settle_refund(
             )
         if cash_back <= 0:
             return applied
-        if refund_method == "cash" and credit_note.cash_session_id is not None:
-            # Cash leaving the drawer goes through the SAME choke point as a
-            # pay-out: lock the session row, then check the live balance under
-            # it. Without this a refund booked its payment row without ever
-            # touching cash_sessions, so a pay-out racing it read the drawer as
-            # full, both committed, and expected_cash went negative.
+        # THE REFUND GOES BACK THE WAY THE MONEY CAME IN. One row per tender the sale actually took,
+        # in the proportions it took them, each naming the payment it reverses - the same shape a
+        # cancellation has used all along (payment_service.reverse_tenders). Before this, a mixed
+        # sale refunded as one row in one method took the whole amount out of the drawer whatever
+        # the sale took, so a day of mixed-tender refunds left the drawer short by exactly the
+        # non-cash share and the card and wallet legs were never reversed at all.
+        #
+        # AN EXPLICIT METHOD STILL WINS, and it is the case the override guard above is about: a
+        # caller who names a tender gets one row in that tender, with the mismatch rule applied to
+        # the name. The default is the split.
+        live = await payment_service.live_tenders(session, invoice.id)
+        money_tenders = [tender.method for tender in live if tender.method in _MONEY_TENDERS]
+        if refund_method is not None and refund_method not in _MONEY_TENDERS:
+            # store_credit and exchange have their own ledger lines above; nothing here.
+            if cash_back > 0:
+                await payment_service.record(
+                    session,
+                    actor=actor,
+                    branch_id=credit_note.branch_id,
+                    amount=-cash_back,
+                    method=refund_method,
+                    return_id=credit_note.id,
+                    cash_session_id=credit_note.cash_session_id,
+                )
+            return applied
+        if refund_method is not None or len(money_tenders) <= 1:
+            # One tender, or a caller who named one: the drawer is touched once, for the whole
+            # share, through the SAME choke point as a pay-out - lock the session row, then check
+            # the live balance under it. Without this a refund booked its payment row without ever
+            # touching cash_sessions, so a pay-out racing it read the drawer as full, both
+            # committed, and expected_cash went negative.
+            method = refund_method or (money_tenders[0] if money_tenders else "cash")
+            if method == "cash" and credit_note.cash_session_id is not None:
+                drawer = await cashier_service.lock_session(session, credit_note.cash_session_id)
+                if drawer is not None and drawer.status == "open":
+                    await cashier_service.require_drawer_covers(
+                        session, drawer=drawer, amount=cash_back, outflow="refund"
+                    )
+            await payment_service.record(
+                session,
+                actor=actor,
+                branch_id=credit_note.branch_id,
+                amount=-cash_back,
+                method=method,
+                return_id=credit_note.id,
+                cash_session_id=credit_note.cash_session_id,
+            )
+            return applied
+        # MIXED TENDERS, NO EXPLICIT METHOD: the split. The cash share is checked against the drawer
+        # before anything is written, so a drawer that cannot cover it refuses the whole refund
+        # rather than half-booking it.
+        cash_share = next(
+            (
+                share
+                for tender, share in await payment_service.shares_by_tender(live, cash_back)
+                if tender.method == "cash"
+            ),
+            Decimal("0.00"),
+        )
+        if cash_share > 0 and credit_note.cash_session_id is not None:
             drawer = await cashier_service.lock_session(session, credit_note.cash_session_id)
             if drawer is not None and drawer.status == "open":
                 await cashier_service.require_drawer_covers(
-                    session, drawer=drawer, amount=cash_back, outflow="refund"
+                    session, drawer=drawer, amount=cash_share, outflow="refund"
                 )
-        await payment_service.record(
+        await payment_service.reverse_tenders(
             session,
             actor=actor,
-            branch_id=credit_note.branch_id,
-            amount=-cash_back,
-            method=refund_method,
-            return_id=credit_note.id,
+            invoice=invoice,
+            amount=cash_back,
             cash_session_id=credit_note.cash_session_id,
+            return_id=credit_note.id,
+            reference_prefix="return",
         )
     return applied
 

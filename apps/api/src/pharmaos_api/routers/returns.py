@@ -194,8 +194,13 @@ class ReturnIn(BaseModel):
     # Kept in step with return_service._REFUND_METHODS. The returns lane is making
     # this route read the service's single list; until then the two must agree, and a
     # wallet sale that cannot be refunded to the wallet is the failure they disagree on.
-    refund_method: str = Field(
-        default="cash", pattern="^(cash|card|wallet|bank_transfer|store_credit)$"
+    # NO DEFAULT METHOD ANY MORE, AND THAT IS THE FIX. It used to default to "cash", so a
+    # return of a mixed-tender sale refunded the whole amount out of the drawer whatever the
+    # sale took. Left unset the refund now goes back across the tenders the sale actually used,
+    # in their proportions; named
+    # explicitly it is one row in that tender, subject to the override rule below.
+    refund_method: str | None = Field(
+        default=None, pattern="^(cash|card|wallet|bank_transfer|store_credit)$"
     )
     # A manager's override for a refund in a tender the sale did not take. Required only when
     # the tender differs; the reason is what makes the override auditable rather than a flag.

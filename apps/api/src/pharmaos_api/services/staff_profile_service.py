@@ -164,6 +164,14 @@ async def sales_history(
                        (SELECT COALESCE(sum(p.amount), 0) FROM payments p
                          WHERE p.invoice_id = i.id AND NOT p.is_deleted
                            AND p.reverses_payment_id IS NULL) AS paid,
+                       -- WHAT CAME BACK, AS ITS OWN NUMBER. A refund row now names the payment it
+                       -- reverses, so it leaves `paid` instead of being netted into it - which is
+                       -- right, but only if the money given back is still reported on this row.
+                       -- A cashier who took 100 and refunded 20 took 100; the 20 is a second
+                       -- fact, not a smaller takings figure with no explanation.
+                       (SELECT COALESCE(sum(-p.amount), 0) FROM payments p
+                         WHERE p.invoice_id = i.id AND NOT p.is_deleted
+                           AND p.reverses_payment_id IS NOT NULL) AS refunded,
                        (SELECT COALESCE(sum(r.total), 0) FROM returns r
                          WHERE r.original_invoice_id = i.id AND NOT r.is_deleted) AS returned,
                        EXISTS (SELECT 1 FROM invoice_cancellations ic
@@ -238,7 +246,10 @@ async def sales_history(
                 "net_of_discount": str(Decimal(row.subtotal) - Decimal(row.discount_amount)),
                 "total": str(row.total),
                 "paid": str(row.paid),
-                "due": str(Decimal(row.total) - Decimal(row.paid)),
+                "refunded": str(row.refunded),
+                # The invoice is settled by what was taken MINUS what was given back; without the
+                # second term a refunded invoice reads as unpaid by exactly the refund.
+                "due": str(Decimal(row.total) - Decimal(row.paid) + Decimal(row.refunded)),
                 "returned_total": str(row.returned),
                 "payment_method": row.payment_method,
                 "currency_code": row.currency_code,
