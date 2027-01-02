@@ -341,37 +341,46 @@ MEASURED_PATHS = (
     "apps/api/",
     "Dockerfile.gate",
     ".github/workflows/gate-image.yml",
+    # THE PATHS THE SUITE READS THAT ARE NOT UNDER apps/api, added to the trigger on 2 Jan 2027 for
+    # the same reason they are listed here: the image is built from the whole tree and the suite
+    # inside it reads these at runtime, so a change to one of them changes what the gate measures.
+    # A path in the trigger and not in this tuple makes the row's fourth answer name the wrong
+    # commits as never-triggered; a path in this tuple and not in the trigger is the defect this
+    # list was widened to fix. test_api_gate_measured_paths.py holds the two together.
+    "tools/design-rules/",
+    "apps/web/harness/check-target-size.mjs",
+    "apps/web/harness/sweep-nested-reads.mjs",
+    "apps/web/scripts/check-title-facts.mjs",
+    "apps/web/scripts/check-three-states.mjs",
 )
 
 
 def _measured_tree_ids(repo: Path, sha: str) -> tuple[str, ...] | None:
-    """The id of EVERY path the gate measures, at one commit - the four the trigger names, not one
-    of them.
+    """The id of the WHOLE TREE at one commit - everything the image was built from.
 
-    THE CARRY RULE COMPARED ONE TREE AND THE GATE RUNS ON FOUR. It asked whether `apps/api` was
-    byte-identical
-    and handed the ancestor's certificate over on that answer alone, while gate-image.yml also
-    triggers on
-    supabase/migrations/**, Dockerfile.gate and its own workflow file - and its header says one of
-    the tests
-    inside the image walks the migrations. So a commit touching ONLY supabase/migrations inherited a
-    certificate for a migrations tree that certificate had never seen, with no diff, no annotation
-    and no red.
-    Migrations are the thing that can destroy a pharmacy's data; a rule that decides whether anyone
-    measured
-    them cannot compare a tree they are not in.
+    IT COMPARED ONE DIRECTORY, THEN FOUR PATHS, AND BOTH WERE ASSUMPTIONS. The image is built from
+    the whole tree (`Dockerfile.gate` does `COPY . /app`) and the suite inside it is a program that
+    can read any path, so "apps/api is byte-identical" is a claim about the bytes under apps/api and
+    not about the suite's subject. The four-path version fixed the migrations half of that and left
+    the rest: measured 2 Jan 2027, `apps/api/tests/test_api_gate_measured_paths.py` reads
+    `.github/workflows/gate-image.yml` and `test_gate_records_are_dated.py` reads
+    `tools/design-rules/check-dynamic-keys.mjs`, `check-state-pages.mjs` and four `apps/web` files -
+    so a commit that changed any of them left apps/api identical, answered CARRIED, and the suite it
+    claimed to have carried would have measured a different file.
 
-    None when a path does not resolve at that commit, which the caller treats as "cannot answer"
-    rather than
-    as a match - a missing id is not an identical id.
+    A claim about a subtree is an assumption about what the program reads. An assumption is not a
+    certificate, so the carry now compares the root tree id: identical means identical, and anything
+    else gets its own run. The cost is real and is the point - every merge whose tree differs needs
+    its own sweep, so merges batch rather than trickle, and a release freezes the tip and certifies
+    it once.
+
+    None when the tree does not resolve at that commit, which the caller treats as "cannot answer"
+    rather than as a match - a missing id is not an identical id.
     """
-    ids: list[str] = []
-    for path in MEASURED_PATHS:
-        resolved = _subtree_id(repo, sha, path)
-        if resolved is None:
-            return None
-        ids.append(f"{path}={resolved}")
-    return tuple(ids)
+    root = _git(repo, "rev-parse", f"{sha}^{{tree}}")
+    if root is None:
+        return None
+    return (f"tree={root}",)
 
 
 def _touches_measured_path(repo: Path, sha: str) -> tuple[bool | None, list[str]]:
@@ -435,12 +444,12 @@ def _nearest_same_api(repo: Path, head: str, limit: int = 400) -> tuple[str | No
             return sha, f"a completed verdict that did not certify it ({first})"
     if same_tree:
         return None, (
-            f"{same_tree} ancestor(s) within {limit} commits carry the same {API_SUBTREE} tree and none of them "  # noqa: E501 - string content that must stay character-for-character; wrapping it would change the value
+            f"{same_tree} ancestor(s) within {limit} commits carry the same whole tree and none of them "  # noqa: E501 - string content that must stay character-for-character; wrapping it would change the value
             "has a record on the ref"
         )
     return (
         None,
-        f"no ancestor within {limit} commits carries the same {API_SUBTREE} tree",
+        f"no ancestor within {limit} commits carries the same whole tree as {head[:12]},",
     )
 
 
@@ -450,7 +459,7 @@ def _subtree_id(repo: Path, sha: str, path: str = API_SUBTREE) -> str | None:
 
 
 def certified_ancestor_with_same_api(repo: Path, head: str) -> tuple[str | None, str]:
-    """THE NEAREST CERTIFIED ANCESTOR WHOSE apps/api TREE IS BYTE-IDENTICAL TO HEAD'S.
+    """THE NEAREST CERTIFIED ANCESTOR WHOSE WHOLE TREE IS BYTE-IDENTICAL TO HEAD'S.
 
     THE QUESTION THIS ROW IS ASKED IS "IS THE API ON THIS TREE CERTIFIED", not "was a gate
     dispatched for
@@ -632,11 +641,12 @@ def verdict(
         return (
             "carried",
             f"certified at {ancestor[:12]} on {RECORD_REF} ({RECORD_DIR}/{ancestor}.green.txt), and the "  # noqa: E501 - string content that must stay character-for-character; wrapping it would change the value
-            f"{API_SUBTREE} tree is UNCHANGED since {ancestor[:12]} - both resolve to "
-            f"{_subtree_id(repo, head)[:12]}, compared as trees rather than inferred from which paths a "  # noqa: E501 - string content that must stay character-for-character; wrapping it would change the value
-            f"commit touched. This commit ({head[:12]}) therefore carries the same API code the gate "  # noqa: E501 - string content that must stay character-for-character; wrapping it would change the value
-            f"measured. NOT A STALE CERTIFICATE: if anything under {API_SUBTREE} had changed, this arm "  # noqa: E501 - string content that must stay character-for-character; wrapping it would change the value
-            "would not answer and the row would be red.",
+            f"WHOLE TREE is UNCHANGED since {ancestor[:12]} - both resolve to the same root tree id, "  # noqa: E501 - string content that must stay character-for-character; wrapping it would change the value
+            f"compared as trees rather than inferred from which paths a commit touched. This commit "  # noqa: E501 - string content that must stay character-for-character; wrapping it would change the value
+            f"({head[:12]}) therefore carries exactly the tree the gate measured. NOT A STALE "  # noqa: E501 - string content that must stay character-for-character; wrapping it would change the value
+            "CERTIFICATE: the comparison is the whole tree because the suite can read any path in "  # noqa: E501 - string content that must stay character-for-character; wrapping it would change the value
+            "it - a subtree claim would be an assumption about its reads, and an assumption is not a "  # noqa: E501 - string content that must stay character-for-character; wrapping it would change the value
+            "certificate.",
         )
     # THE DEFAULT IS THE REAL READER. A default of None would have made every caller that did not
     # pass a
@@ -700,7 +710,7 @@ def verdict(
         ancestor, said = _nearest_same_api(repo, head)
         if ancestor:
             where = (
-                f"the nearest ancestor with the same {API_SUBTREE} tree is {ancestor[:12]}, and the record for "  # noqa: E501 - string content that must stay character-for-character; wrapping it would change the value
+                f"the nearest ancestor with the same whole tree is {ancestor[:12]}, and the record for "  # noqa: E501 - string content that must stay character-for-character; wrapping it would change the value
                 f"it is {said}"
             )
         else:

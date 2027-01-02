@@ -88,12 +88,38 @@ on:
       - '!apps/api/scripts/gate-api-last-verdict.txt'
       - 'Dockerfile.gate'
       - '.github/workflows/gate-image.yml'
+      # AND THE PATHS THE SUITE READS THAT ARE NOT UNDER apps/api. The filter was narrower than the
+      # subject: the image is built from the whole tree and the suite inside it reads files outside
+      # apps/api at runtime - this workflow file itself (test_api_gate_measured_paths), two
+      # tools/design-rules scripts and four apps/web harness/script files (test_gate_records_are_dated).
+      # A change to any of them changed what the gate measures and triggered nothing, so a later
+      # certificate that "carried" was a claim about a tree the suite had never read.
+      # apps/api/tests/test_api_gate_measured_paths.py fails when a path the suite reads is missing
+      # from this list, so the list cannot drift from the reads.
+      - 'tools/design-rules/**'
+      - 'apps/web/harness/check-target-size.mjs'
+      - 'apps/web/harness/sweep-nested-reads.mjs'
+      - 'apps/web/scripts/check-title-facts.mjs'
+      - 'apps/web/scripts/check-three-states.mjs'
   pull_request:
     paths:
       - 'supabase/migrations/**'
       - 'apps/api/**'
       - 'Dockerfile.gate'
       - '.github/workflows/gate-image.yml'
+      # AND THE PATHS THE SUITE READS THAT ARE NOT UNDER apps/api. The filter was narrower than the
+      # subject: the image is built from the whole tree and the suite inside it reads files outside
+      # apps/api at runtime - this workflow file itself (test_api_gate_measured_paths), two
+      # tools/design-rules scripts and four apps/web harness/script files (test_gate_records_are_dated).
+      # A change to any of them changed what the gate measures and triggered nothing, so a later
+      # certificate that "carried" was a claim about a tree the suite had never read.
+      # apps/api/tests/test_api_gate_measured_paths.py fails when a path the suite reads is missing
+      # from this list, so the list cannot drift from the reads.
+      - 'tools/design-rules/**'
+      - 'apps/web/harness/check-target-size.mjs'
+      - 'apps/web/harness/sweep-nested-reads.mjs'
+      - 'apps/web/scripts/check-title-facts.mjs'
+      - 'apps/web/scripts/check-three-states.mjs'
 
 env:
   # THE COMMIT THIS RUN JUDGES. On a pull request GITHUB_SHA is refs/pull/N/merge.
