@@ -52,19 +52,28 @@ def _git(root: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def _commit(root: Path, message: str) -> str:
+def _commit(root: Path, message: str, *, allow_empty: bool = False) -> str:
+    # EVERY COMMIT THIS FILE MAKES CARRIES ITS OWN IDENTITY, AND ONE OF THEM DID NOT (2 Jan 2027).
+    # The empty-commit test called `_git(root, "commit", "--allow-empty", ...)` directly, so it used
+    # whatever identity the machine had: green on a laptop that has one, red inside the gate image,
+    # which does not - `git commit` exits 128 and the chunk fails with "returned non-zero exit
+    # status 128" rather than with anything about the carry rule. Measured in the image on run
+    # 53338916283,
+    # chunk 104, and reproduced here by running the same test with GIT_CONFIG_GLOBAL=/dev/null.
+    args = [
+        "git",
+        "-c",
+        "user.email=carry-rule@test.invalid",
+        "-c",
+        "user.name=carry rule test",
+        "commit",
+        "-q",
+    ]
+    if allow_empty:
+        args.append("--allow-empty")
+    args += ["-m", message]
     subprocess.run(  # noqa: S603
-        [
-            "git",
-            "-c",
-            "user.email=carry-rule@test.invalid",
-            "-c",
-            "user.name=carry rule test",
-            "commit",
-            "-q",
-            "-m",
-            message,
-        ],
+        args,
         cwd=root,
         check=True,
         capture_output=True,
@@ -134,7 +143,7 @@ def test_a_commit_that_changed_nothing_still_carries(repo: Path) -> None:
     module = _load()
     _commit(repo, "base")
     first = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "commit", "--allow-empty", "-q", "-m", "empty")
+    _commit(repo, "empty", allow_empty=True)
     second = _git(repo, "rev-parse", "HEAD")
     before = module._measured_tree_ids(repo, first)
     after = module._measured_tree_ids(repo, second)
